@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 jobs:
-  build:
+  build-ksu:
     runs-on: ubuntu-latest
     timeout-minutes: 90
 
@@ -35,23 +35,36 @@ jobs:
           "$RUNNER_TEMP/clang/bin/clang" --version | head -n 2
           "$RUNNER_TEMP/clang/bin/clang" --version | head -n 1 | grep -q "Android (15071444"
 
-      - name: Integrate SukiSU Nova (KernelSU)
+      - name: Integrate SukiSU-Ultra (builtin-new, no KPM, me.weishu.kernelsu)
         run: |
-          if curl -fLSs --connect-timeout 15 --max-time 60 "https://git.zako.shirkneko.top:20004/shirkneko/SukiSU/raw/branch/main/kernel/setup.sh" -o /tmp/ksu_setup.sh; then
-            echo "Using SukiSU Nova setup.sh (builtin-new)"
-            bash /tmp/ksu_setup.sh builtin-new
-          else
-            echo "Fallback: Using SukiSU-Ultra setup.sh (builtin)"
-            curl -fLSs "https://raw.githubusercontent.com/SukiSU-Ultra/SukiSU-Ultra/main/kernel/setup.sh" | bash -s builtin
-          fi
+          git clone --depth=1 --branch builtin-new https://github.com/SukiSU-Ultra/SukiSU-Ultra.git KernelSU
+          ln -sf ../KernelSU/kernel drivers/kernelsu
+          grep -q "kernelsu" drivers/Makefile || printf "\nobj-\$(CONFIG_KSU) += kernelsu/\n" >> drivers/Makefile
+          grep -q 'source "drivers/kernelsu/Kconfig"' drivers/Kconfig || sed -i '/endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+          # Preserve user's installed me.weishu.kernelsu manager
+          sed -i 's/^KSU_PACKAGE_NAME := .*/KSU_PACKAGE_NAME := me.weishu.kernelsu/' KernelSU/kernel/Makefile
+          sed -i 's/^KSU_EXPECTED_SIZE := .*/KSU_EXPECTED_SIZE := 0x033b/' KernelSU/kernel/Makefile
+          sed -i 's/^KSU_EXPECTED_HASH := .*/KSU_EXPECTED_HASH := c371061b19d8c7d7d6133c6a9bafe198fa944e50c1b31c9d8daa8d7f1fc2d2d6/' KernelSU/kernel/Makefile
+          grep -E "^KSU_(PACKAGE_NAME|EXPECTED_SIZE|EXPECTED_HASH)" KernelSU/kernel/Makefile
+          grep -q "^KSU_PACKAGE_NAME := me.weishu.kernelsu$" KernelSU/kernel/Makefile
+          grep -q "^KSU_EXPECTED_SIZE := 0x033b$" KernelSU/kernel/Makefile
+          grep -q "^KSU_EXPECTED_HASH := c371061b19d8c7d7d6133c6a9bafe198fa944e50c1b31c9d8daa8d7f1fc2d2d6$" KernelSU/kernel/Makefile
           ls -la drivers/kernelsu
 
-      - name: Configure kernel
+      - name: Configure kernel (KSU)
         env:
           PATH: "${{ runner.temp }}/clang/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
         run: |
           mkdir -p out
           cp spes-stock.config out/.config
+          scripts/config --file out/.config \
+            --disable CONFIG_KPM \
+            --disable CONFIG_KSU_SUSFS \
+            --enable CONFIG_KSU \
+            --enable CONFIG_KSU_TAMPER_SYSCALL_TABLE \
+            --enable CONFIG_KSU_LSM_SECURITY_HOOKS \
+            --enable CONFIG_KSU_FEATURE_ADBROOT \
+            --enable CONFIG_KSU_HEURISTIC_IN_TREE_BUILD
           make O=out \
             ARCH=arm64 \
             LLVM=1 \
@@ -60,9 +73,15 @@ jobs:
             CLANG_TRIPLE=aarch64-linux-gnu- \
             TARGET_BOARD_PLATFORM=bengal \
             olddefconfig
-          grep -E "CONFIG_KSU|CONFIG_QCA_CLD_WLAN|CONFIG_CFI_CLANG|CONFIG_LTO_CLANG|CONFIG_THINLTO|CONFIG_NL80211_TESTMODE" out/.config | head -n 40
+          grep -E "CONFIG_KSU|CONFIG_KPM|CONFIG_QCA_CLD_WLAN|CONFIG_CFI_CLANG|CONFIG_LTO_CLANG|CONFIG_THINLTO|CONFIG_NL80211_TESTMODE" out/.config | head -n 50
+          ! grep -q "^CONFIG_KPM=y" out/.config
+          ! grep -q "^CONFIG_KSU_SUSFS=y" out/.config
+          grep -q "^CONFIG_KSU=y" out/.config
+          grep -q "^CONFIG_KSU_TAMPER_SYSCALL_TABLE=y" out/.config
+          grep -q "^CONFIG_CFI_CLANG=y" out/.config
+          grep -q "^CONFIG_QCA_CLD_WLAN=y" out/.config
 
-      - name: Build Image.gz
+      - name: Build Image.gz (KSU)
         env:
           PATH: "${{ runner.temp }}/clang/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
         run: |
@@ -76,10 +95,81 @@ jobs:
             Image.gz
           ls -lh out/arch/arm64/boot/Image.gz
 
-      - name: Upload kernel artifact
+      - name: Upload kernel artifact (KSU)
         uses: actions/upload-artifact@v4
         with:
-          name: spes-kernel-image
+          name: spes-kernel-image-ksu
+          path: |
+            out/arch/arm64/boot/Image.gz
+            out/.config
+          retention-days: 7
+
+  build-noksu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/share/swift
+          df -h
+
+      - name: Checkout kernel source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev cpio kmod xz-utils zstd python3 curl git build-essential ca-certificates
+
+      - name: Download AOSP clang-r596125 (build 15071444)
+        run: |
+          mkdir -p "$RUNNER_TEMP/clang"
+          curl -fSL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/e7a1fa9e953f2d3ffba29f1436e9124977df813c/clang-r596125.tar.gz" | tar -xz -C "$RUNNER_TEMP/clang"
+          "$RUNNER_TEMP/clang/bin/clang" --version | head -n 2
+          "$RUNNER_TEMP/clang/bin/clang" --version | head -n 1 | grep -q "Android (15071444"
+
+      - name: Configure kernel (no KSU)
+        env:
+          PATH: "${{ runner.temp }}/clang/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        run: |
+          mkdir -p out
+          cp spes-stock.config out/.config
+          sed -i '/^CONFIG_KSU/d; /^CONFIG_KPM/d' out/.config
+          make O=out \
+            ARCH=arm64 \
+            LLVM=1 \
+            LLVM_IAS=1 \
+            LD=ld.lld \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            TARGET_BOARD_PLATFORM=bengal \
+            olddefconfig
+          grep -E "CONFIG_KSU|CONFIG_KPM|CONFIG_QCA_CLD_WLAN|CONFIG_CFI_CLANG|CONFIG_LTO_CLANG|CONFIG_THINLTO|CONFIG_NL80211_TESTMODE" out/.config | head -n 40
+          ! grep -q "^CONFIG_KSU=y" out/.config
+          ! grep -q "^CONFIG_KPM=y" out/.config
+          grep -q "^CONFIG_QCA_CLD_WLAN=y" out/.config
+
+      - name: Build Image.gz (no KSU)
+        env:
+          PATH: "${{ runner.temp }}/clang/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        run: |
+          make -j"$(nproc)" O=out \
+            ARCH=arm64 \
+            LLVM=1 \
+            LLVM_IAS=1 \
+            LD=ld.lld \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            TARGET_BOARD_PLATFORM=bengal \
+            Image.gz
+          ls -lh out/arch/arm64/boot/Image.gz
+
+      - name: Upload kernel artifact (no KSU)
+        uses: actions/upload-artifact@v4
+        with:
+          name: spes-kernel-image-noksu
           path: |
             out/arch/arm64/boot/Image.gz
             out/.config
