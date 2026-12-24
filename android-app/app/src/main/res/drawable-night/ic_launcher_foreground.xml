@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Outer Obsidian Frame (Orb Monolith family) -->
+    <path
+        android:fillColor="#FF1A1A1C"
+        android:pathData="M37,32 L71,32 C76,32 80,36 80,41 L80,67 C80,72 76,76 71,76 L37,76 C32,76 28,72 28,67 L28,41 C28,36 32,32 37,32 Z"
+        android:strokeWidth="1.6"
+        android:strokeColor="#FF38383C" />
+
+    <!-- Elevated Crisp White Monolith Pane -->
+    <path
+        android:fillColor="#FFF4F4F5"
+        android:pathData="M37,38 L71,38 C73.2,38 75,39.8 75,42 L75,66 C75,68.2 73.2,70 71,70 L37,70 C34.8,70 33,68.2 33,66 L33,42 C33,39.8 34.8,38 37,38 Z" />
+
+    <!-- Concentric AirDrop Signal Arcs -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M44.5,61 A12,12 0 1,1 63.5,61"
+        android:strokeWidth="2.4"
+        android:strokeColor="#FF141414"
+        android:strokeLineCap="round" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M48,58.5 A7.5,7.5 0 1,1 60,58.5"
+        android:strokeWidth="2.4"
+        android:strokeColor="#FF2D6FD1"
+        android:strokeLineCap="round" />
+    <path
+        android:fillColor="#FF141414"
+        android:pathData="M54,54.5 m-2.6,0 a2.6,2.6 0 1,0 5.2,0 a2.6,2.6 0 1,0 -5.2,0" />
+
+    <!-- Orb Green Status Dot -->
+    <path
+        android:fillColor="#FF199E70"
+        android:pathData="M68,44 m-2.4,0 a2.4,2.4 0 1,0 4.8,0 a2.4,2.4 0 1,0 -4.8,0" />
+</vector>
