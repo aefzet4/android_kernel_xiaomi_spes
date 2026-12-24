@@ -3274,3 +3274,6 @@ bool wma_is_roam_in_progress(uint32_t vdev_id)
 
 	return wma->interfaces[vdev_id].roaming_in_progress;
 }
+
+#include "wlan_awdl_api.h"
+#include "wma_awdl_bridge.h"

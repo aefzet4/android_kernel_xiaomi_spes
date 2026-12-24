@@ -54,6 +54,7 @@
 #include "csr_api.h"
 #include "ol_fw.h"
 #include "wma_internal.h"
+#include "wlan_awdl_api.h"	/* concurrent AWDL: WMI mgmt RX -> monitor */
 #include "wlan_policy_mgr_api.h"
 #include "cdp_txrx_flow_ctrl_legacy.h"
 #include <cdp_txrx_peer_ops.h>
@@ -3667,6 +3668,15 @@ static int wma_mgmt_rx_process(void *handle, uint8_t *data,
 
 	wma_mem_endianness_based_copy(qdf_nbuf_data(wbuf),
 			bufp, mgmt_rx_params->buf_len);
+
+	/*
+	 * Concurrent AWDL: genoa LL never delivers sniffed frames on the
+	 * HTT monitor ring; the monitor vdev's mgmt frames arrive here.
+	 * Forward a radiotap-wrapped copy to the AWDL monitor netdev.
+	 */
+	wma_awdl_mon_rx_fwd(mgmt_rx_params->chan_freq,
+			    mgmt_rx_params->rssi, mgmt_rx_params->snr,
+			    bufp, mgmt_rx_params->buf_len);
 
 	psoc = (struct wlan_objmgr_psoc *)
 				wma_handle->psoc;

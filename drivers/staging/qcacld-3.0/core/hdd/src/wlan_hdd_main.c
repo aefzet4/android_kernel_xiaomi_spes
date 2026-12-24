@@ -2579,6 +2579,17 @@ bool hdd_is_valid_mac_address(const uint8_t *mac_addr)
 	return xdigit == 12 && (separator == 5 || separator == 0);
 }
 
+#include "wlan_awdl_api.h"
+#ifdef FEATURE_MONITOR_MODE_SUPPORT
+static netdev_tx_t hdd_awdl_mon_xmit(struct sk_buff *skb,
+				     struct net_device *dev);
+static int hdd_awdl_mon_set_mac(struct net_device *dev, void *addr);
+static void hdd_awdl_on_mon_open(struct hdd_adapter *adapter);
+static void hdd_awdl_on_mon_stop(struct hdd_adapter *adapter);
+static void hdd_awdl_on_mon_chan(struct hdd_adapter *adapter, uint32_t freq);
+static void hdd_awdl_on_driver_exit(struct hdd_context *hdd_ctx);
+#endif
+
 /**
  * hdd_mon_mode_ether_setup() - Update monitor mode struct net_device.
  * @dev: Handle to struct net_device to be updated.
@@ -2591,6 +2602,7 @@ static void hdd_mon_mode_ether_setup(struct net_device *dev)
 	dev->type               = ARPHRD_IEEE80211_RADIOTAP;
 	dev->hard_header_len    = ETH_HLEN;
 	dev->mtu                = ETH_DATA_LEN;
+	dev->max_mtu            = 8192;
 	dev->addr_len           = ETH_ALEN;
 	dev->tx_queue_len       = 1000; /* Ethernet wants good queues */
 	dev->flags              = IFF_BROADCAST|IFF_MULTICAST;
@@ -2656,6 +2668,36 @@ static int __hdd_mon_open(struct net_device *dev)
 		set_bit(DEVICE_IFACE_OPENED, &adapter->event_flags);
 	}
 
+	/* Concurrent AWDL monitor, vdevless mode (v7 default, awdl_mon_vdev=0):
+	 * awdlmon0 is a plain AF_PACKET capture/TX handle.  RX arrives via the
+	 * WMI mgmt-rx fwd hook (p2p MAC RX filter armed on the NDI vdev at
+	 * awdl_enable=1) and TX via the mgmt-TX bridge - neither needs a FW
+	 * monitor vdev.  Skip hdd_start_adapter()/hdd_set_mon_rx_cb() here:
+	 * the monitor vdev's OTHER_BSS mgmt-rx flood exhausted FW memory every
+	 * ~200-270 delivered frames in v5/v6 ring-off runs (T1-T4: vdevless
+	 * runs delivered filter frames with zero FW crashes). */
+	if (adapter->device_mode == QDF_MONITOR_MODE &&
+	    hdd_awdl_mon_coexist_owned() &&
+	    hdd_awdl_mon_vdevless()) {
+		hdd_awdl_on_mon_open(adapter);
+		return 0;
+	}
+
+	/* Concurrent AWDL monitor, legacy mode (awdl_mon_vdev=1): create the
+	 * monitor vdev before the RX callback registration below (the
+	 * dedicated-mode branch above is skipped in coexist mode, but
+	 * hdd_set_mon_rx_cb() needs the vdev for cdp_vdev_register() +
+	 * sme_create_mon_session()). */
+	if (adapter->device_mode == QDF_MONITOR_MODE &&
+	    hdd_awdl_mon_coexist_owned() &&
+	    !test_bit(SME_SESSION_OPENED, &adapter->event_flags)) {
+		ret = hdd_start_adapter(adapter);
+		if (ret) {
+			hdd_err("AWDL: monitor vdev start failed :%d", ret);
+			return ret;
+		}
+	}
+
 	ret = hdd_set_mon_rx_cb(dev);
 
 	if (!ret)
@@ -2666,6 +2708,9 @@ static int __hdd_mon_open(struct net_device *dev)
 						 PLD_BUS_WIDTH_VERY_HIGH);
 		pld_request_bus_bandwidth(hdd_ctx->parent_dev,
 					  PLD_BUS_WIDTH_VERY_HIGH);
+#ifdef FEATURE_MONITOR_MODE_SUPPORT
+		hdd_awdl_on_mon_open(adapter);
+#endif
 	}
 
 	return ret;
@@ -4179,6 +4224,9 @@ static int __hdd_stop(struct net_device *dev)
 	 * Notice that hdd_stop_adapter is requested not to close the session
 	 * That is intentional to be able to scan if it is a STA/P2P interface
 	 */
+#ifdef FEATURE_MONITOR_MODE_SUPPORT
+	hdd_awdl_on_mon_stop(adapter);
+#endif
 	hdd_stop_adapter(hdd_ctx, adapter);
 
 	/* DeInit the adapter. This ensures datapath cleanup as well */
@@ -4858,10 +4906,12 @@ static const struct net_device_ops wlan_drv_ops = {
 };
 
 #ifdef FEATURE_MONITOR_MODE_SUPPORT
-/* Monitor mode net_device_ops, doesnot Tx and most of operations. */
+/* Monitor mode net_device_ops with concurrent AWDL radiotap TX bridge. */
 static const struct net_device_ops wlan_mon_drv_ops = {
 	.ndo_open = hdd_mon_open,
 	.ndo_stop = hdd_stop,
+	.ndo_start_xmit = hdd_awdl_mon_xmit,
+	.ndo_set_mac_address = hdd_awdl_mon_set_mac,
 	.ndo_get_stats = hdd_get_stats,
 };
 
@@ -7831,7 +7881,13 @@ int wlan_hdd_set_mon_chan(struct hdd_adapter *adapter, qdf_freq_t freq,
 	enum phy_ch_width ch_width;
 	int ret;
 
-	if (hdd_get_conparam() != QDF_GLOBAL_MONITOR_MODE) {
+	/* Concurrent AWDL monitor: allow the SME-roam channel change while
+	 * the coexist monitor vdev is up.  v7 vdevless awdlmon0 has no
+	 * monitor vdev/session to retune - reject instead (awdl_freq re-arms
+	 * the RX filter, see hdd_awdl_freq_set). */
+	if (hdd_get_conparam() != QDF_GLOBAL_MONITOR_MODE &&
+	    (!hdd_awdl_mon_coexist_owned() ||
+	     hdd_awdl_mon_vdevless())) {
 		hdd_err("Not supported, device is not in monitor mode");
 		return -EINVAL;
 	}
@@ -7934,6 +7990,8 @@ int wlan_hdd_set_mon_chan(struct hdd_adapter *adapter, qdf_freq_t freq,
 				  status);
 
 		adapter->monitor_mode_vdev_up_in_progress = false;
+	} else {
+		hdd_awdl_on_mon_chan(adapter, freq);
 	}
 
 	return qdf_status_to_os_return(status);
@@ -8096,6 +8154,15 @@ QDF_STATUS hdd_start_all_adapters(struct hdd_context *hdd_ctx)
 						QDF_MONITOR_MODE)) {
 				hdd_set_pktcapture_cb(adapter->dev,
 						      OL_TXRX_PDEV_ID);
+				break;
+			}
+			/* Concurrent AWDL monitor, vdevless mode: no FW
+			 * monitor vdev/session exists (see __hdd_mon_open).
+			 * Re-assert netdev state only - the calls below
+			 * would recreate the monitor vdev after SSR. */
+			if (hdd_awdl_mon_coexist_owned() &&
+			    hdd_awdl_mon_vdevless()) {
+				hdd_awdl_on_mon_open(adapter);
 				break;
 			}
 			hdd_start_station_adapter(adapter);
@@ -8816,6 +8883,9 @@ void hdd_wlan_exit(struct hdd_context *hdd_ctx)
 
 	hdd_enter();
 
+#ifdef FEATURE_MONITOR_MODE_SUPPORT
+	hdd_awdl_on_driver_exit(hdd_ctx);
+#endif
 	hdd_debugfs_ini_config_deinit(hdd_ctx);
 	hdd_debugfs_mws_coex_info_deinit(hdd_ctx);
 	hdd_psoc_idle_timer_stop(hdd_ctx);
@@ -18181,3 +18251,6 @@ static const struct kernel_param_ops timer_multiplier_ops = {
 
 module_param_cb(timer_multiplier, &timer_multiplier_ops, NULL, 0644);
 
+#ifdef FEATURE_MONITOR_MODE_SUPPORT
+#include "wlan_hdd_awdl.h"
+#endif

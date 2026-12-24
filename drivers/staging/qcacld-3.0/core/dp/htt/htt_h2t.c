@@ -47,6 +47,7 @@
 
 #include <htt_internal.h>
 #include <wlan_policy_mgr_api.h>
+#include <wlan_awdl_api.h>
 
 #define HTT_MSG_BUF_SIZE(msg_bytes) \
 	((msg_bytes) + HTC_HEADER_LEN + HTC_HDR_ALIGNMENT_PADDING)
@@ -534,7 +535,8 @@ QDF_STATUS htt_h2t_rx_ring_cfg_msg_ll(struct htt_pdev_t *pdev)
 	enable_ppdu_start = 0;
 	enable_ppdu_end = 0;
 #endif
-	if (QDF_GLOBAL_MONITOR_MODE == cds_get_conparam()) {
+	if ((QDF_GLOBAL_MONITOR_MODE == cds_get_conparam()) ||
+	    hdd_awdl_mon_ring_armed()) {
 		enable_ctrl_data  = 1;
 		enable_mgmt_data  = 1;
 		enable_null_data  = 1;

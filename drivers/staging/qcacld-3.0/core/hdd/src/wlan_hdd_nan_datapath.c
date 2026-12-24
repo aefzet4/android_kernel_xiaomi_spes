@@ -43,6 +43,8 @@
 #include "qdf_util.h"
 #include <cdp_txrx_misc.h>
 #include "wlan_fwol_ucfg_api.h"
+#include "osif_vdev_sync.h"
+#include "wlan_awdl_api.h"
 
 /**
  * hdd_nan_datapath_target_config() - Configure NAN datapath features
@@ -1006,4 +1008,107 @@ void hdd_ndp_peer_departed_handler(uint8_t vdev_id, uint16_t sta_id,
 		if (!ucfg_is_ndi_dbs_supported(hdd_ctx->psoc))
 			hdd_indicate_active_ndp_cnt(hdd_ctx->psoc, vdev_id, 0);
 	}
+}
+
+/*
+ * Concurrent AWDL NDI lifecycle (awdlndi0): create/delete the NAN data
+ * interface on demand from the HDD AWDL controller, outside the NAN
+ * vendor command path. Mirrors hdd_ndi_open() + hdd_ndi_start() minus
+ * the NAN transaction bookkeeping, with the operating channel taken
+ * from the AWDL frequency instead of the NAN social channels.
+ */
+int hdd_awdl_ndi_create(struct hdd_context *hdd_ctx, const char *iface_name,
+			const uint8_t *mac_addr, uint32_t freq,
+			struct hdd_adapter **out_adapter)
+{
+	struct hdd_adapter *adapter;
+	struct osif_vdev_sync *sync = NULL;
+	uint8_t mac_copy[ETH_ALEN];
+	uint8_t op_channel;
+	int ret;
+
+	if (!hdd_ctx || !iface_name || !mac_addr || !out_adapter)
+		return -EINVAL;
+
+	memcpy(mac_copy, mac_addr, ETH_ALEN);
+
+	rtnl_lock();
+	ret = osif_vdev_sync_create_and_trans(wiphy_dev(hdd_ctx->wiphy), &sync);
+	if (ret) {
+		rtnl_unlock();
+		hdd_err("AWDL: NDI osif_vdev_sync_create_and_trans failed (%d)", ret);
+		return ret;
+	}
+	adapter = hdd_open_adapter(hdd_ctx, QDF_NDI_MODE, iface_name,
+				   mac_copy, NET_NAME_UNKNOWN, true);
+	if (!adapter) {
+		osif_vdev_sync_trans_stop(sync);
+		osif_vdev_sync_destroy(sync);
+		rtnl_unlock();
+		hdd_err("AWDL: hdd_open_adapter(QDF_NDI_MODE) failed");
+		return -EINVAL;
+	}
+	osif_vdev_sync_register(adapter->dev, sync);
+	osif_vdev_sync_trans_stop(sync);
+	rtnl_unlock();
+
+	ret = hdd_init_nan_data_mode(adapter);
+	if (ret) {
+		hdd_err("AWDL: hdd_init_nan_data_mode failed (%d)", ret);
+		goto err_close;
+	}
+
+	op_channel = wlan_reg_freq_to_chan(hdd_ctx->pdev, freq);
+	ret = hdd_ndi_start_bss(adapter, op_channel);
+	if (ret) {
+		hdd_err("AWDL: hdd_ndi_start_bss failed (%d)", ret);
+		goto err_deinit;
+	}
+
+	msleep(150);
+	*out_adapter = adapter;
+	return 0;
+
+err_deinit:
+	hdd_vdev_destroy(adapter);
+err_close:
+	hdd_awdl_ndi_destroy(hdd_ctx, adapter);
+	return ret;
+}
+
+/*
+ * Tear awdlndi0 down: the __wlan_hdd_del_virtual_intf() NDI path
+ * (stop/deinit/close under the osif_vdev_sync transition dance). The
+ * interface MAC is not taken from the dynamic MAC pool, so no
+ * wlan_hdd_release_intf_addr() is needed here.
+ */
+int hdd_awdl_ndi_destroy(struct hdd_context *hdd_ctx,
+			 struct hdd_adapter *adapter)
+{
+	struct osif_vdev_sync *sync = NULL;
+	int ret;
+
+	if (!hdd_ctx || !adapter)
+		return 0;
+
+	rtnl_lock();
+	adapter->delete_in_progress = true;
+	ret = osif_vdev_sync_trans_start_wait(adapter->dev, &sync);
+	if (!ret) {
+		osif_vdev_sync_unregister(adapter->dev);
+		osif_vdev_sync_wait_for_ops(sync);
+
+		hdd_stop_adapter(hdd_ctx, adapter);
+		hdd_deinit_adapter(hdd_ctx, adapter, true);
+		hdd_close_adapter(hdd_ctx, adapter, true);
+
+		osif_vdev_sync_trans_stop(sync);
+		osif_vdev_sync_destroy(sync);
+	} else {
+		hdd_stop_adapter(hdd_ctx, adapter);
+		hdd_deinit_adapter(hdd_ctx, adapter, true);
+		hdd_close_adapter(hdd_ctx, adapter, true);
+	}
+	rtnl_unlock();
+	return 0;
 }

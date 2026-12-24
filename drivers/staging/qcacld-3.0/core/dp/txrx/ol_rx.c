@@ -56,6 +56,7 @@
 #include <cdp_txrx_handle.h>
 #include <pld_common.h>
 #include <htt_internal.h>
+#include <wlan_awdl_api.h>
 
 #ifndef OL_RX_INDICATION_MAX_RECORDS
 #define OL_RX_INDICATION_MAX_RECORDS 2048
@@ -1553,6 +1554,67 @@ void ol_rx_frames_free(htt_pdev_handle htt_pdev, qdf_nbuf_t frames)
 }
 
 #ifdef WLAN_FULL_REORDER_OFFLOAD
+/*
+ * Concurrent AWDL monitor coexist (guacamole LL datapath): helpers to
+ * route rx in-order indications bound for the AWDL monitor vdev
+ * through the monitor-mode radiotap pop and the monitor vdev's OSIF
+ * rx callback (hdd_mon_rx_packet_cbk, registered via hdd_set_mon_rx_cb
+ * -> cdp_vdev_register).
+ */
+
+/* is this monitor (radiotap) msdu an 802.11 data frame? */
+static bool ol_rx_awdl_is_data_msdu(qdf_nbuf_t msdu)
+{
+	uint8_t *data = qdf_nbuf_data(msdu);
+	uint32_t len = qdf_nbuf_len(msdu);
+	uint16_t it_len;
+
+	/* radiotap header: it_version(1) it_pad(1) it_len(2, LE) */
+	if (len < 4)
+		return false;
+	it_len = (uint16_t)(data[2] | (data[3] << 8));
+	if (it_len < 4 || (len - it_len) < 1)
+		return false;
+
+	return (data[it_len] & IEEE80211_FC0_TYPE_MASK) ==
+		IEEE80211_FC0_TYPE_DATA;
+}
+
+static void
+ol_rx_awdl_mon_deliver(struct ol_txrx_vdev_t *mon_vdev, qdf_nbuf_t head_msdu)
+{
+	qdf_nbuf_t msdu = head_msdu;
+
+	if (qdf_unlikely(!mon_vdev->rx)) {
+		while (msdu) {
+			qdf_nbuf_t next = qdf_nbuf_next(msdu);
+
+			qdf_nbuf_free(msdu);
+			msdu = next;
+		}
+		return;
+	}
+
+	while (msdu) {
+		qdf_nbuf_t next = qdf_nbuf_next(msdu);
+
+		/*
+		 * mo data frames can be dropped selectively with the
+		 * awdl_mo_data_rx module parameter; management/ctrl
+		 * frames are always delivered to the monitor vdev.
+		 */
+		if (!hdd_awdl_mon_mo_data_rx() &&
+		    ol_rx_awdl_is_data_msdu(msdu))
+			qdf_nbuf_free(msdu);
+		else {
+			TXRX_STATS_MSDU_INCR(mon_vdev->pdev, rx.delivered,
+					     msdu);
+			mon_vdev->rx(mon_vdev->osif_dev, msdu);
+		}
+		msdu = next;
+	}
+}
+
 void
 ol_rx_in_order_indication_handler(ol_txrx_pdev_handle pdev,
 				  qdf_nbuf_t rx_ind_msg,
@@ -1569,6 +1631,8 @@ ol_rx_in_order_indication_handler(ol_txrx_pdev_handle pdev,
 	uint32_t msdu_count;
 	uint8_t pktlog_bit;
 	uint32_t filled = 0;
+	struct ol_txrx_vdev_t *awdl_mon_vdev = NULL;
+	bool awdl_mon = false;
 
 	if (tid >= OL_TXRX_NUM_EXT_TIDS) {
 		ol_txrx_err("invalid tid, %u", tid);
@@ -1586,6 +1650,23 @@ ol_rx_in_order_indication_handler(ol_txrx_pdev_handle pdev,
 		ol_txrx_err("Invalid pdev passed!");
 		qdf_assert_always(pdev);
 		return;
+	}
+
+	/*
+	 * Concurrent AWDL monitor coexist: AWDL peers are not present in
+	 * the host peer table, so their rx in-order indications carry an
+	 * unknown peer id (or the AWDL monitor vdev's own peer). Pop
+	 * those with the monitor-mode radiotap pop for delivery to the
+	 * monitor vdev; the concurrently running STA keeps the normal
+	 * decap path.
+	 */
+	if (qdf_unlikely(hdd_awdl_mon_ring_dispatch()) &&
+	    QDF_GLOBAL_MONITOR_MODE != cds_get_conparam()) {
+		awdl_mon_vdev = (struct ol_txrx_vdev_t *)
+			ol_txrx_get_vdev_from_vdev_id(hdd_awdl_mon_vdev_id());
+		if (awdl_mon_vdev &&
+		    (!peer || peer->vdev == awdl_mon_vdev))
+			awdl_mon = true;
 	}
 
 #if defined(HELIUMPLUS_DEBUG)
@@ -1606,8 +1687,15 @@ ol_rx_in_order_indication_handler(ol_txrx_pdev_handle pdev,
 	 * This also attaches each rx MSDU descriptor to the
 	 * corresponding rx MSDU network buffer.
 	 */
-	status = htt_rx_amsdu_pop(htt_pdev, rx_ind_msg, &head_msdu,
-				  &tail_msdu, &msdu_count);
+	if (awdl_mon)
+		status = htt_rx_mon_amsdu_rx_in_order_pop_ll(htt_pdev,
+							     rx_ind_msg,
+							     &head_msdu,
+							     &tail_msdu,
+							     &msdu_count);
+	else
+		status = htt_rx_amsdu_pop(htt_pdev, rx_ind_msg, &head_msdu,
+					  &tail_msdu, &msdu_count);
 	ol_rx_ind_record_event(status, OL_RX_INDICATION_POP_END);
 
 	if (qdf_unlikely(0 == status)) {
@@ -1639,6 +1727,11 @@ ol_rx_in_order_indication_handler(ol_txrx_pdev_handle pdev,
 	 * if this is an offload indication, peer id is carried in the
 	 * rx buffer
 	 */
+	if (awdl_mon) {
+		ol_rx_awdl_mon_deliver(awdl_mon_vdev, head_msdu);
+		return;
+	}
+
 	if (peer) {
 		vdev = peer->vdev;
 	} else {
