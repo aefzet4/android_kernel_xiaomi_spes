@@ -16,6 +16,7 @@ static DEFINE_MUTEX(hdd_awdl_lock);
 static struct hdd_adapter *hdd_awdl_ndi_adapter;
 static struct hdd_adapter *hdd_awdl_mon_adapter;
 static bool hdd_awdl_enabled;
+static bool hdd_awdl_mon_borrowed;
 static bool hdd_awdl_mon_flags_owned;
 static bool hdd_awdl_p2p_pruned;
 static uint32_t hdd_awdl_freq_mhz = 2437; /* Default AWDL social channel 6 (2.4 GHz DBS with 5 GHz STA) */
@@ -33,16 +34,16 @@ MODULE_PARM_DESC(awdl_sta_regular_rx,
 module_param_named(awdl_mo_data_rx, hdd_awdl_mo_data_rx, bool, 0644);
 MODULE_PARM_DESC(awdl_mo_data_rx,
 		 "Enable MO Data filter on AWDL LMAC for unassociated AWDL QoS Data RX (default 1)");
-module_param_named(awdl_mon_ring, hdd_awdl_mon_ring, bool, 0444);
+module_param_named(awdl_mon_ring, hdd_awdl_mon_ring, bool, 0644);
 MODULE_PARM_DESC(awdl_mon_ring,
 		 "Arm HTT rx ring monitor delivery flags at HTT attach (load-time, pktlog-style; required for concurrent AWDL RX)");
-module_param_named(awdl_open_bits, hdd_awdl_open_bits, int, 0444);
+module_param_named(awdl_open_bits, hdd_awdl_open_bits, int, 0644);
 MODULE_PARM_DESC(awdl_open_bits,
 		 "mon-open hook mask: bit0=monitor vdev channel sync (legacy awdl_mon_vdev=1 mode), bit1=arm TX bridge + RX MAC filter at ifup (default 0)");
-module_param_named(awdl_arm_at_enable, hdd_awdl_arm_at_enable, bool, 0444);
+module_param_named(awdl_arm_at_enable, hdd_awdl_arm_at_enable, bool, 0644);
 MODULE_PARM_DESC(awdl_arm_at_enable,
 		 "Arm TX bridge + RX MAC filter at awdl_enable=1 without awdlmon0 ifup (default 1)");
-module_param_named(awdl_mon_vdev, hdd_awdl_mon_vdev, bool, 0444);
+module_param_named(awdl_mon_vdev, hdd_awdl_mon_vdev, bool, 0644);
 MODULE_PARM_DESC(awdl_mon_vdev,
 		 "Legacy mode: create a FW monitor vdev + SME session at awdlmon0 ifup (v6 behavior; its OTHER_BSS mgmt-rx flood exhausts FW every ~200-270 delivered frames, default 0 = vdevless)");
 
@@ -177,7 +178,9 @@ static int hdd_awdl_arm_tx_and_filter(struct hdd_adapter *mon_adapter)
 	if (ret)
 		return ret;
 
-	ret = wma_awdl_rx_filter_arm(ndi_vdev_id, mon_adapter->mac_addr.bytes,
+	ret = wma_awdl_rx_filter_arm(ndi_vdev_id,
+				     hdd_awdl_mon_borrowed ? hdd_awdl_mac_addr :
+							     mon_adapter->mac_addr.bytes,
 				     (uint16_t)freq);
 	if (ret)
 		pr_warn("AWDL: rx mac filter arm returned %d (continuing)\n", ret);
@@ -268,6 +271,12 @@ static void hdd_awdl_on_mon_open(struct hdd_adapter *adapter)
 	if (adapter->dev)
 		adapter->dev->mtu = 8192;
 
+	if (hdd_awdl_mon_borrowed) {
+		netif_carrier_on(adapter->dev);
+		netif_tx_wake_all_queues(adapter->dev);
+		return;
+	}
+
 	/* 4.14: no per-deflink monitor ctx — the station ctx ch_info is the
 	 * caller-pre-set contract of wlan_hdd_set_mon_chan() (see
 	 * hdd_mon_select_cbmode()). */
@@ -305,6 +314,9 @@ static void hdd_awdl_on_mon_open(struct hdd_adapter *adapter)
 static void hdd_awdl_on_mon_stop(struct hdd_adapter *adapter)
 {
 	if (!adapter || adapter != READ_ONCE(hdd_awdl_mon_adapter))
+		return;
+
+	if (hdd_awdl_mon_borrowed)
 		return;
 
 	/* v7: when armed at awdl_enable=1 (default), a plain awdlmon0 ifdown
@@ -464,6 +476,12 @@ static int hdd_awdl_teardown_locked(struct hdd_context *hdd_ctx)
 
 	wma_awdl_bridge_stop();
 
+	if (hdd_awdl_mon_borrowed) {
+		WRITE_ONCE(hdd_awdl_mon_adapter, NULL);
+		hdd_awdl_mon_borrowed = false;
+		mon = NULL;
+	}
+
 	need_rtnl = mon != NULL;
 	if (need_rtnl)
 		rtnl_lock();
@@ -550,6 +568,44 @@ static int hdd_awdl_setup_locked(struct hdd_context *hdd_ctx)
 	ret = wlan_hdd_validate_context(hdd_ctx);
 	if (ret)
 		return ret;
+
+	/* Exclusive con_mode=4 (QDF_GLOBAL_MONITOR_MODE) dual-mode path:
+	 * borrow the existing wlan0 monitor adapter for RX + TX entry while
+	 * creating awdlndi0 as the NDI TX bridge and HW ACK anchor. */
+	if (cds_get_conparam() == QDF_GLOBAL_MONITOR_MODE) {
+		mon = hdd_get_adapter(hdd_ctx, QDF_MONITOR_MODE);
+		if (!mon || !mon->dev) {
+			pr_err("AWDL: con_mode=4 monitor adapter not found\n");
+			return -ENODEV;
+		}
+		memcpy(ndi_mac, hdd_awdl_mac_addr, ETH_ALEN);
+		ndi_mac[0] = (ndi_mac[0] | 0x02) & 0xfe;
+		ndi_mac[4] ^= 0x80;
+		ret = hdd_awdl_ndi_create(hdd_ctx, "awdlndi0", ndi_mac,
+					  freq, &ndi);
+		if (ret) {
+			pr_err("AWDL: con_mode=4 NDI create/start failed (%d)\n", ret);
+			return ret;
+		}
+		hdd_awdl_ndi_adapter = ndi;
+		hdd_awdl_mon_borrowed = true;
+		WRITE_ONCE(hdd_awdl_mon_adapter, mon);
+		hdd_awdl_enabled = true;
+		ret = hdd_awdl_arm_tx_and_filter(mon);
+		if (ret) {
+			pr_err("AWDL: con_mode=4 arm TX bridge failed (%d)\n", ret);
+			hdd_awdl_teardown_locked(hdd_ctx);
+			return ret;
+		}
+		mon->dev->max_mtu = 8192;
+		mon->dev->mtu = 8192;
+		netif_carrier_on(mon->dev);
+		netif_tx_wake_all_queues(mon->dev);
+		pr_info("AWDL: ready (con_mode=4 borrowed mon=%s ndi=%s ndi_vdev=%u freq=%u mac=%pM)\n",
+			mon->dev->name, ndi->dev->name, ndi->vdev_id,
+			freq, hdd_awdl_mac_addr);
+		return 0;
+	}
 
 	/* 1. Create and start concurrent NDI vdev (WMI_VDEV_TYPE_NDI=7).
 	 * Use a distinct locally-administered MAC for NDI's SME session so
@@ -689,14 +745,15 @@ static int hdd_awdl_freq_set(const char *val, const struct kernel_param *kp)
 	mutex_lock(&hdd_awdl_lock);
 	WRITE_ONCE(hdd_awdl_freq_mhz, freq);
 	mon = hdd_awdl_mon_adapter;
-	if (mon && hdd_awdl_mon_vdevless() && hdd_awdl_ndi_adapter &&
-	    READ_ONCE(hdd_awdl_enabled)) {
-		/* v7 vdevless: no monitor vdev to retune - move the mgmt-TX
-		 * bridge and re-arm the p2p MAC RX filter on the NDI vdev at
-		 * the new frequency (mirrors hdd_awdl_on_mon_chan). */
+	if (mon && (hdd_awdl_mon_vdevless() || hdd_awdl_mon_borrowed) &&
+	    hdd_awdl_ndi_adapter && READ_ONCE(hdd_awdl_enabled)) {
+		/* v7 vdevless or con_mode=4 borrowed: no coexist monitor vdev
+		 * to retune - move the mgmt-TX bridge and re-arm the p2p MAC
+		 * RX filter on the NDI vdev at the new frequency. */
 		wma_awdl_bridge_set_freq((uint16_t)freq);
 		wma_awdl_rx_filter_arm(hdd_awdl_ndi_adapter->vdev_id,
-				       mon->mac_addr.bytes,
+				       hdd_awdl_mon_borrowed ? hdd_awdl_mac_addr :
+							       mon->mac_addr.bytes,
 				       (uint16_t)freq);
 		mutex_unlock(&hdd_awdl_lock);
 		return 0;

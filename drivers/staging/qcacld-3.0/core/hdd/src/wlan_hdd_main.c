@@ -2676,7 +2676,8 @@ static int __hdd_mon_open(struct net_device *dev)
 	 * the monitor vdev's OTHER_BSS mgmt-rx flood exhausted FW memory every
 	 * ~200-270 delivered frames in v5/v6 ring-off runs (T1-T4: vdevless
 	 * runs delivered filter frames with zero FW crashes). */
-	if (adapter->device_mode == QDF_MONITOR_MODE &&
+	if (con_mode != QDF_GLOBAL_MONITOR_MODE &&
+	    adapter->device_mode == QDF_MONITOR_MODE &&
 	    hdd_awdl_mon_coexist_owned() &&
 	    hdd_awdl_mon_vdevless()) {
 		hdd_awdl_on_mon_open(adapter);
@@ -2688,7 +2689,8 @@ static int __hdd_mon_open(struct net_device *dev)
 	 * dedicated-mode branch above is skipped in coexist mode, but
 	 * hdd_set_mon_rx_cb() needs the vdev for cdp_vdev_register() +
 	 * sme_create_mon_session()). */
-	if (adapter->device_mode == QDF_MONITOR_MODE &&
+	if (con_mode != QDF_GLOBAL_MONITOR_MODE &&
+	    adapter->device_mode == QDF_MONITOR_MODE &&
 	    hdd_awdl_mon_coexist_owned() &&
 	    !test_bit(SME_SESSION_OPENED, &adapter->event_flags)) {
 		ret = hdd_start_adapter(adapter);
