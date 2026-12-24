@@ -1,4 +1,4 @@
-name: Build spes AirDrop Userspace (owly + APK)
+name: Build spes AirDrop Userspace (owly)
 
 on:
   push:
@@ -23,6 +23,15 @@ jobs:
           git clone --depth 1 https://github.com/Th0rgal/qualcomm-airdrop.git qualcomm-airdrop
           git -C qualcomm-airdrop log -n 1 --oneline
 
+      - name: Pin omdrop-owl base commit 5dc74d091be051188cca311830ab760388118698
+        run: |
+          mkdir -p "$RUNNER_TEMP/owly-work/src/omdrop-owl"
+          git -C "$RUNNER_TEMP/owly-work/src/omdrop-owl" init
+          git -C "$RUNNER_TEMP/owly-work/src/omdrop-owl" remote add origin https://github.com/t4t5/omdrop-owl.git
+          git -C "$RUNNER_TEMP/owly-work/src/omdrop-owl" fetch --depth 1 origin 5dc74d091be051188cca311830ab760388118698
+          git -C "$RUNNER_TEMP/owly-work/src/omdrop-owl" checkout FETCH_HEAD
+          git -C "$RUNNER_TEMP/owly-work/src/omdrop-owl" log -n 1 --oneline
+
       - name: Build static owly-aarch64-musl
         run: |
           WORK_DIR="$RUNNER_TEMP/owly-work" \
@@ -38,54 +47,4 @@ jobs:
         with:
           name: spes-owly-musl
           path: ${{ runner.temp }}/owly-out/owly-aarch64-musl
-          retention-days: 7
-
-  build-apk:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-
-    steps:
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-
-      - name: Set up Gradle 8.10.2
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.10.2'
-
-      - name: Clone qualcomm-airdrop
-        run: |
-          git clone --depth 1 https://github.com/Th0rgal/qualcomm-airdrop.git qualcomm-airdrop
-          git -C qualcomm-airdrop log -n 1 --oneline
-
-      - name: Customize device name for Redmi Note 11
-        run: |
-          sed -i 's/Razr 60 Ultra/Redmi Note 11/g' \
-            qualcomm-airdrop/android-app/app/src/main/java/com/th0rgal/razrairdrop/AirDropController.kt \
-            qualcomm-airdrop/android-app/app/src/main/java/com/th0rgal/razrairdrop/AirDropWakeService.kt
-          grep -rn "Redmi Note 11" \
-            qualcomm-airdrop/android-app/app/src/main/java/com/th0rgal/razrairdrop/AirDropController.kt \
-            qualcomm-airdrop/android-app/app/src/main/java/com/th0rgal/razrairdrop/AirDropWakeService.kt
-
-      - name: Install Android SDK 35
-        run: |
-          echo "ANDROID_HOME=$ANDROID_HOME"
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0"
-
-      - name: Build Android companion APK
-        run: |
-          BUILD_OUT="$RUNNER_TEMP/apk-out" \
-          bash qualcomm-airdrop/scripts/build/build_android_apk.sh
-          ls -lh "$RUNNER_TEMP/apk-out/razr-airdrop-debug.apk"
-          sha256sum "$RUNNER_TEMP/apk-out/razr-airdrop-debug.apk"
-
-      - name: Upload APK artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: spes-airdrop-apk
-          path: ${{ runner.temp }}/apk-out/razr-airdrop-debug.apk
           retention-days: 7
