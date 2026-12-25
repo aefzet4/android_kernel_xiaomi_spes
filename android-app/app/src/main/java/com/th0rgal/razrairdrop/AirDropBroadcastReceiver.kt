@@ -27,10 +27,12 @@ class AirDropBroadcastReceiver : BroadcastReceiver() {
         const val ACTION_INCOMING_REQUEST = "com.th0rgal.razrairdrop.ACTION_INCOMING_REQUEST"
         const val ACTION_ACCEPT_REQUEST = "com.th0rgal.razrairdrop.ACTION_ACCEPT_REQUEST"
         const val ACTION_DECLINE_REQUEST = "com.th0rgal.razrairdrop.ACTION_DECLINE_REQUEST"
+        const val ACTION_CANCEL_TRANSFER = "com.th0rgal.razrairdrop.ACTION_CANCEL_TRANSFER"
         const val ACTION_TRANSFER_PROGRESS = "com.th0rgal.razrairdrop.ACTION_TRANSFER_PROGRESS"
         private const val CHANNEL_INCOMING_ID = "airdrop_incoming"
         private const val CHANNEL_TRANSFER_ID = "airdrop_transfer"
         private const val NOTIF_ID = 8771
+        private const val NOTIF_ID_SEND = 8772
         private const val NOTIF_ID_PROGRESS = 8773
     }
 
@@ -100,6 +102,21 @@ class AirDropBroadcastReceiver : BroadcastReceiver() {
                     try {
                         val ok = AirDropController.declineIncoming(appCtx)
                         Log.i(TAG, "declineIncoming result=$ok")
+                    } finally {
+                        pending.finish()
+                    }
+                }
+            }
+            ACTION_CANCEL_TRANSFER -> {
+                Log.i(TAG, "User tapped Cancel on transfer notification")
+                val pending = goAsync()
+                val nm = NotificationManagerCompat.from(appCtx)
+                nm.cancel(NOTIF_ID_SEND)
+                nm.cancel(NOTIF_ID_PROGRESS)
+                CoroutineScope(Dispatchers.IO).launch {
+                    try {
+                        val ok = AirDropController.cancelTransfer(appCtx)
+                        Log.i(TAG, "cancelTransfer result=$ok")
                     } finally {
                         pending.finish()
                     }
@@ -231,7 +248,14 @@ class AirDropBroadcastReceiver : BroadcastReceiver() {
         if (done) {
             builder.setProgress(0, 0, false).setAutoCancel(true)
         } else {
+            val cancelIntent = PendingIntent.getBroadcast(
+                context,
+                3,
+                Intent(context, AirDropBroadcastReceiver::class.java).setAction(ACTION_CANCEL_TRANSFER),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
             builder.setProgress(100, progress.coerceIn(0, 100), progress < 0)
+                .addAction(0, "Cancel", cancelIntent)
         }
 
         NotificationManagerCompat.from(context).notify(NOTIF_ID_PROGRESS, builder.build())

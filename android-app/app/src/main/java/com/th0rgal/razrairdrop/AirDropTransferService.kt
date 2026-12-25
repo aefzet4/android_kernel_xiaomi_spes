@@ -19,6 +19,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -124,11 +126,36 @@ class AirDropTransferService : Service() {
         startFg("Sending to $displayName\u2026")
 
         scope.launch {
+            val pollJob = launch {
+                while (isActive) {
+                    delay(500)
+                    val tp = AirDropController.readTransferProgress() ?: continue
+                    if (tp.active && tp.direction == "send") {
+                        val detail = buildString {
+                            append(formatTransferBytes(tp.bytesDone))
+                            if (tp.bytesTotal > 0L) {
+                                append(" / ").append(formatTransferBytes(tp.bytesTotal))
+                            }
+                            if (tp.speedBps > 0L) {
+                                append(" · ").append(formatTransferSpeed(tp.speedBps))
+                            }
+                        }
+                        updateNotificationProgress(
+                            title = "Sending to $displayName",
+                            contentText = detail,
+                            percent = tp.percent,
+                        )
+                    }
+                }
+            }
+
             val result = when {
                 filePaths != null -> AirDropController.sendFiles(peer, filePaths)
                 url != null -> AirDropController.sendUrl(peer, url)
                 else -> SendResult(false, "No payload")
             }
+
+            pollJob.cancel()
 
             // Clean up staging dir now that transfer is complete
             runCatching { stagingDir?.deleteRecursively() }
@@ -171,6 +198,15 @@ class AirDropTransferService : Service() {
         }
     }
 
+    private fun updateNotificationProgress(title: String, contentText: String, percent: Int) {
+        if (ContextCompat.checkSelfPermission(
+                this, Manifest.permission.POST_NOTIFICATIONS
+            ) != PackageManager.PERMISSION_GRANTED
+        ) return
+        val notif = buildProgressNotif(contentText, ongoing = true, title = title, percent = percent)
+        NotificationManagerCompat.from(this).notify(NOTIF_ID, notif)
+    }
+
     private fun updateNotificationDone(displayName: String, result: SendResult) {
         if (ContextCompat.checkSelfPermission(
                 this, Manifest.permission.POST_NOTIFICATIONS
@@ -181,7 +217,12 @@ class AirDropTransferService : Service() {
         NotificationManagerCompat.from(this).notify(NOTIF_ID, notif)
     }
 
-    private fun buildProgressNotif(contentText: String, ongoing: Boolean): Notification {
+    private fun buildProgressNotif(
+        contentText: String,
+        ongoing: Boolean,
+        title: String = "AirDrop",
+        percent: Int = -1,
+    ): Notification {
         val tapIntent = PendingIntent.getActivity(
             this, 0,
             Intent(this, MainActivity::class.java).addFlags(
@@ -189,17 +230,42 @@ class AirDropTransferService : Service() {
             ),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        return NotificationCompat.Builder(this, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_qs_airdrop)
-            .setContentTitle("AirDrop")
+            .setContentTitle(title)
             .setContentText(contentText)
             .setOngoing(ongoing)
             .setOnlyAlertOnce(true)
-            .setProgress(0, 0, ongoing)        // indeterminate while in-flight
             .setContentIntent(tapIntent)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setCategory(NotificationCompat.CATEGORY_PROGRESS)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .build()
+
+        if (ongoing) {
+            val cancelIntent = PendingIntent.getBroadcast(
+                this,
+                4,
+                Intent(this, AirDropBroadcastReceiver::class.java)
+                    .setAction(AirDropBroadcastReceiver.ACTION_CANCEL_TRANSFER),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            builder.setProgress(100, percent.coerceIn(0, 100), percent < 0)
+                .addAction(0, "Cancel", cancelIntent)
+        } else {
+            builder.setProgress(0, 0, false).setAutoCancel(true)
+        }
+        return builder.build()
+    }
+
+    private fun formatTransferBytes(bytes: Long): String = when {
+        bytes >= 1_048_576L -> "%.1f MB".format(bytes / 1_048_576.0)
+        bytes >= 1_024L -> "%.1f KB".format(bytes / 1_024.0)
+        else -> "$bytes B"
+    }
+
+    private fun formatTransferSpeed(bps: Long): String = when {
+        bps >= 1_048_576L -> "%.1f MB/s".format(bps / 1_048_576.0)
+        bps >= 1_024L -> "${bps / 1_024L} KB/s"
+        else -> "$bps B/s"
     }
 }

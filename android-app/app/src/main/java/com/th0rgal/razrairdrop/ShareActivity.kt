@@ -93,6 +93,13 @@ class ShareActivity : ComponentActivity() {
                         } else if (url != null) {
                             AirDropTransferService.startSendUrl(this, peer, url, dir)
                         }
+                        runCatching {
+                            startActivity(
+                                Intent(this, MainActivity::class.java).addFlags(
+                                    Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                                )
+                            )
+                        }
                     },
                     onOpenAndroidQuickShare = {
                         val forwarded = Intent(intent).apply {

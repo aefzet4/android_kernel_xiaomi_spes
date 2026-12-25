@@ -98,6 +98,8 @@ private fun AirDropSettingsScreen() {
 
     val initialCached = remember { AirDropController.readCachedState() }
     var state by remember { mutableStateOf(initialCached ?: AirDropState()) }
+    var transfer by remember { mutableStateOf(AirDropController.readTransferProgress()) }
+    var cancelling by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var scanning by remember { mutableStateOf(false) }
     var scannedPeers by remember { mutableStateOf<List<AirDropPeer>>(emptyList()) }
@@ -129,6 +131,14 @@ private fun AirDropSettingsScreen() {
             syncInputsFrom(s)
         }
         AirDropBleWake.setDiscoverableActive(context, s.discoverable)
+    }
+
+    // Poll live transfer.json every 500ms for smooth progress & speed display
+    LaunchedEffect(Unit) {
+        while (true) {
+            transfer = AirDropController.readTransferProgress()
+            delay(500)
+        }
     }
 
     // Respect current Off/Ask/Auto state on launch; never force-pause normal Wi-Fi
@@ -340,6 +350,114 @@ private fun AirDropSettingsScreen() {
                                 colors.onSurfaceVariant
                             },
                         )
+                    }
+                }
+            }
+
+            // Live Transfer Progress Card (both Send and Receive)
+            val activeTransfer = transfer?.takeIf { it.active }
+            if (activeTransfer != null) {
+                val isSend = activeTransfer.direction == "send"
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(20.dp),
+                    colors = CardDefaults.cardColors(
+                        containerColor = colors.secondaryContainer,
+                    ),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (isSend) Icons.Rounded.FileUpload else Icons.Rounded.FileDownload,
+                                contentDescription = null,
+                                tint = colors.onSecondaryContainer,
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = if (isSend) {
+                                        "Sending to ${activeTransfer.peer.ifBlank { "Apple device" }}"
+                                    } else {
+                                        "Receiving from ${activeTransfer.peer.ifBlank { "Apple device" }}"
+                                    },
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = colors.onSecondaryContainer,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                if (activeTransfer.file.isNotBlank()) {
+                                    Text(
+                                        text = activeTransfer.file,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = colors.onSecondaryContainer.copy(alpha = 0.8f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                            if (activeTransfer.percent in 0..100) {
+                                Text(
+                                    text = "${activeTransfer.percent}%",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = colors.onSecondaryContainer,
+                                )
+                            }
+                        }
+
+                        if (activeTransfer.percent in 0..100) {
+                            LinearProgressIndicator(
+                                progress = { activeTransfer.percent / 100f },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        } else {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            val bytesText = buildString {
+                                append(formatBytesUi(activeTransfer.bytesDone))
+                                if (activeTransfer.bytesTotal > 0L) {
+                                    append(" / ").append(formatBytesUi(activeTransfer.bytesTotal))
+                                }
+                                if (activeTransfer.speedBps > 0L) {
+                                    append(" · ").append(formatSpeedUi(activeTransfer.speedBps))
+                                }
+                            }
+                            Text(
+                                text = bytesText,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = colors.onSecondaryContainer,
+                                modifier = Modifier.weight(1f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            OutlinedButton(
+                                onClick = {
+                                    scope.launch {
+                                        cancelling = true
+                                        AirDropController.cancelTransfer(context)
+                                        transfer = AirDropController.readTransferProgress()
+                                        cancelling = false
+                                    }
+                                },
+                                enabled = !cancelling,
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
+                            ) {
+                                Text(if (cancelling) "Cancelling…" else "Cancel")
+                            }
+                        }
                     }
                 }
             }
@@ -757,6 +875,18 @@ private fun AirDropSettingsScreen() {
             }
         }
     }
+}
+
+private fun formatBytesUi(bytes: Long): String = when {
+    bytes >= 1_048_576L -> "%.1f MB".format(bytes / 1_048_576.0)
+    bytes >= 1_024L -> "%.1f KB".format(bytes / 1_024.0)
+    else -> "$bytes B"
+}
+
+private fun formatSpeedUi(bps: Long): String = when {
+    bps >= 1_048_576L -> "%.1f MB/s".format(bps / 1_048_576.0)
+    bps >= 1_024L -> "${bps / 1_024L} KB/s"
+    else -> "$bps B/s"
 }
 
 private fun formatFriendlyStoragePath(realPath: String): String {

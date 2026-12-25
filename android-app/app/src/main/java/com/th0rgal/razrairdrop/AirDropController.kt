@@ -89,8 +89,21 @@ data class SendResult(
     val message: String,
 )
 
+data class TransferProgress(
+    val active: Boolean = false,
+    val direction: String = "",
+    val peer: String = "",
+    val file: String = "",
+    val bytesDone: Long = 0L,
+    val bytesTotal: Long = 0L,
+    val percent: Int = -1,
+    val speedBps: Long = 0L,
+    val stage: String = "",
+)
+
 object AirDropController {
     private const val STATE_JSON_PATH = "/data/local/tmp/awdl/state.json"
+    private const val TRANSFER_JSON_PATH = "/data/local/tmp/awdl/transfer.json"
     private const val IPC_DIR_PATH = "/data/local/tmp/awdl/ipc"
     private val CTL_CANDIDATES = listOf(
         "/data/adb/modules/razr-airdrop/bin/airdropctl",
@@ -170,6 +183,30 @@ object AirDropController {
         val file = File(STATE_JSON_PATH)
         if (!file.canRead()) return null
         return runCatching { parseStateJson(file.readText()) }.getOrNull()
+    }
+
+    /** Fast non-root read of live transfer.json written by airdropd. */
+    fun readTransferProgress(): TransferProgress? {
+        val file = File(TRANSFER_JSON_PATH)
+        if (!file.canRead()) return null
+        return runCatching {
+            val obj = JSONObject(file.readText())
+            if (!obj.optBoolean("active", false)) {
+                TransferProgress(active = false)
+            } else {
+                TransferProgress(
+                    active = true,
+                    direction = obj.optString("direction", ""),
+                    peer = obj.optString("peer", ""),
+                    file = obj.optString("file", ""),
+                    bytesDone = obj.optLong("bytes_done", 0L),
+                    bytesTotal = obj.optLong("bytes_total", 0L),
+                    percent = obj.optInt("percent", -1),
+                    speedBps = obj.optLong("speed_bps", 0L),
+                    stage = obj.optString("stage", "transfer"),
+                )
+            }
+        }.getOrNull()
     }
 
     suspend fun getStatus(): AirDropState {
@@ -320,8 +357,14 @@ object AirDropController {
             else -> ""
         }
         val quotedFiles = filePaths.joinToString(" ") { shellQuote(it) }
-        val res = runCtl("send $targetArgs -- $quotedFiles", timeoutMs = 120_000L)
+        val res = runCtl("send $targetArgs -- $quotedFiles", timeoutMs = 900_000L)
         return parseSendResult(res)
+    }
+
+    suspend fun cancelTransfer(context: Context? = null): Boolean {
+        val res = runCtl("cancel", timeoutMs = 15_000L)
+        context?.let { requestTileSync(it) }
+        return res.exitCode == 0
     }
 
     suspend fun sendUrl(peer: AirDropPeer, url: String): SendResult {

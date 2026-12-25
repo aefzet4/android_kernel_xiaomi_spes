@@ -66,6 +66,7 @@
                 <action android:name="com.th0rgal.razrairdrop.ACTION_INCOMING_REQUEST" />
                 <action android:name="com.th0rgal.razrairdrop.ACTION_ACCEPT_REQUEST" />
                 <action android:name="com.th0rgal.razrairdrop.ACTION_DECLINE_REQUEST" />
+                <action android:name="com.th0rgal.razrairdrop.ACTION_CANCEL_TRANSFER" />
                 <!-- Auto-mode receive progress from airdropd: stage=transfer|done|hide -->
                 <action android:name="com.th0rgal.razrairdrop.ACTION_TRANSFER_PROGRESS" />
             </intent-filter>
